@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,7 +39,8 @@ import (
 )
 
 // The tests in this file compare the histogram export, which parses the bucket
-// bounds once (#3818), with copies of the code it replaced.
+// bounds once for its three percentiles (#3818), with a copy of the code it
+// replaced. The histogram itself is still stored by SetHistogramMetric.
 
 // referenceGetPercentile is HistogramMetricValue.GetPercentile at 5303a54b.
 func referenceGetPercentile(h *HistogramMetricValue, percentile float64) (float64, error) {
@@ -110,75 +110,12 @@ func referenceGetPercentile(h *HistogramMetricValue, percentile float64) (float6
 	return 0, fmt.Errorf("percentile not found")
 }
 
-// referenceSetHistogramMetric is SetHistogramMetric at 5303a54b, calling the copy of
-// histogramCollector.Set below.
-func referenceSetHistogramMetric(name string, help string, value *HistogramMetricValue, labelNames []string, labelValues ...string) {
-	if value == nil {
-		return
-	}
-
-	customHistogramsMu.RLock()
-	collector, ok := customHistograms[name]
-	customHistogramsMu.RUnlock()
-
-	if !ok {
-		customHistogramsMu.Lock()
-		collector, ok = customHistograms[name]
-		if !ok {
-			collector = newHistogramCollector(name, help, labelNames)
-			prometheus.MustRegister(collector)
-			customHistograms[name] = collector
-		}
-		customHistogramsMu.Unlock()
-	}
-
-	// Different engines can expose the same histogram family with different
-	// extra labels. Reuse the label schema registered for the family.
-	if !slices.Equal(collector.labelNames, labelNames) {
-		labelValues = orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)
-	}
-	referenceCollectorSet(collector, value, labelValues...)
-}
-
-// referenceCollectorSet is histogramCollector.Set at 5303a54b.
-func referenceCollectorSet(c *histogramCollector, value *HistogramMetricValue, labelValues ...string) {
-	if value == nil || len(labelValues) != len(c.labelNames) {
-		return
-	}
-
-	buckets := make(map[float64]uint64, len(value.Buckets))
-	for bound, cumulativeCount := range value.Buckets {
-		bound = strings.TrimSpace(bound)
-		upper, err := strconv.ParseFloat(bound, 64)
-		if err != nil {
-			continue
-		}
-		if cumulativeCount < 0 {
-			continue
-		}
-		buckets[upper] = uint64(cumulativeCount)
-	}
-
-	snapshot := &histogramSnapshot{
-		labelValues: append([]string(nil), labelValues...),
-		count:       uint64(value.Count),
-		sum:         value.Sum,
-		buckets:     buckets,
-	}
-
-	key := strings.Join(labelValues, "\xff")
-
-	c.mu.Lock()
-	c.data[key] = snapshot
-	c.mu.Unlock()
-}
-
 // referenceEmitHistogram is the histogram branch of EmitMetricToPrometheus at
-// 5303a54b, calling the copies above.
+// 5303a54b, calling the copy of GetPercentile above.
 func referenceEmitHistogram(routingCtx *types.RoutingContext, pod *v1.Pod, metricName string, metricValue MetricValue, extra map[string]string) {
 	labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
 	if hv := metricValue.GetHistogramValue(); hv != nil {
-		referenceSetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
+		SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
 		for _, q := range []struct {
 			suffix     string
 			percentile float64

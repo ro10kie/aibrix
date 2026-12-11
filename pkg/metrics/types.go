@@ -199,8 +199,8 @@ type histogramBucket struct {
 }
 
 // parseHistogramBuckets parses the bucket bounds and sorts the buckets by bound.
-// It is separate from GetPercentile so that an export can parse once for the
-// histogram and its three percentiles (#3818).
+// It is separate from GetPercentile so that an export can parse once for its
+// three percentiles (#3818).
 func parseHistogramBuckets(raw map[string]float64) ([]histogramBucket, error) {
 	var buckets []histogramBucket
 	for k, v := range raw {
