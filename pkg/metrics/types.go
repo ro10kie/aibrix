@@ -202,7 +202,7 @@ type histogramBucket struct {
 // It is separate from GetPercentile so that an export can parse once for its
 // three percentiles (#3818).
 func parseHistogramBuckets(raw map[string]float64) ([]histogramBucket, error) {
-	var buckets []histogramBucket
+	buckets := make([]histogramBucket, 0, len(raw))
 	for k, v := range raw {
 		if k == "+Inf" {
 			buckets = append(buckets, histogramBucket{upper: math.Inf(1), count: v, isInf: true})
