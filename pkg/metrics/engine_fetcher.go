@@ -279,7 +279,7 @@ func (ef *EngineMetricsFetcher) FetchAllTypedMetrics(ctx context.Context, endpoi
 }
 
 // FetchAllTypedMetricsWithCache is FetchAllTypedMetrics for an endpoint whose last parsed
-// scrape cache keeps: a family whose lines have not changed since is not parsed again.
+// scrape cache keeps: a scrape whose filtered text has not changed since is not parsed again.
 // A nil cache parses every family.
 func (ef *EngineMetricsFetcher) FetchAllTypedMetricsWithCache(ctx context.Context, endpoint, engineType, identifier string, requestedMetrics []string, cache *ScrapeCache) (*EngineMetricsResult, error) {
 	return ef.fetchTypedMetrics(ctx, endpoint, engineType, identifier, "", requestedMetrics, cache)

@@ -78,9 +78,9 @@ vllm:time_to_first_token_seconds_sum{engine="1",model_name="m"} 0.2
 vllm:time_to_first_token_seconds_count{engine="1",model_name="m"} 1
 `
 
-func keptScrapeOf(cache *ScrapeCache) keptScrape {
+func keptScrapeOf(cache *ScrapeCache) map[string]*dto.MetricFamily {
 	if kept := cache.last.Load(); kept != nil {
-		return *kept
+		return kept.families
 	}
 	return nil
 }
@@ -94,16 +94,13 @@ func sortedNames[V any](families map[string]V) []string {
 	return names
 }
 
-// reusedFamilies returns the families of after that are before's entries, not new parses.
-func reusedFamilies(before, after keptScrape) []string {
-	var reused []string
-	for name, k := range after {
-		if b, ok := before[name]; ok && &b.lines[0] == &k.lines[0] && b.family == k.family {
-			reused = append(reused, name)
-		}
+// reusedFamilies returns the families of before if the scrape after it left it in place, which a
+// scrape that parsed does only when it returned the kept parse; none otherwise.
+func reusedFamilies(before, after *keptScrape) []string {
+	if before == nil || after != before || len(before.families) == 0 {
+		return nil
 	}
-	sort.Strings(reused)
-	return reused
+	return sortedNames(before.families)
 }
 
 func readSet(names ...string) map[string]struct{} {
@@ -138,16 +135,15 @@ func parseAsWithoutCache(t *testing.T, cache *ScrapeCache, text string, read map
 	return got, nil
 }
 
-// requireKeptAsParsed requires each kept family to equal a new parse of its kept lines,
-// so that nothing has written into a kept family or its series.
+// requireKeptAsParsed requires the kept parse to equal a new parse of the kept text, so that
+// nothing has written into a kept family or its series.
 func requireKeptAsParsed(t *testing.T, cache *ScrapeCache, msg string) {
 	t.Helper()
-	for name, k := range keptScrapeOf(cache) {
+	if kept := cache.last.Load(); kept != nil {
 		var parser expfmt.TextParser
-		parsed, err := parser.TextToMetricFamilies(bytes.NewReader(k.lines))
-		require.NoError(t, err, "%s: kept lines of %s", msg, name)
-		require.Equal(t, []string{name}, sortedNames(parsed), "%s: kept lines of %s", msg, name)
-		require.True(t, proto.Equal(parsed[name], k.family), "%s: kept family %s", msg, name)
+		parsed, err := parser.TextToMetricFamilies(bytes.NewReader(kept.text))
+		require.NoError(t, err, "%s: kept text", msg)
+		requireEqualFamilies(t, parsed, kept.families, msg+": kept parse")
 	}
 }
 
@@ -172,11 +168,10 @@ func TestParseFamiliesWithCache(t *testing.T) {
 		text string
 		// read replaces the row's read set for this step.
 		read []string
-		// reused are the families taken from the kept scrape; kept are those kept afterwards.
-		reused, kept []string
-		// same is set when the kept scrape stays the object it was: every family it holds is
-		// unchanged, and no other family is read.
-		same bool
+		// reused is set when the kept parse is returned and stays kept, which every family of
+		// it is or none; kept are the families kept afterwards.
+		reused bool
+		kept   []string
 		// errLine is the line a failed parse names, which is the line without a cache too.
 		errLine int
 	}
@@ -188,63 +183,65 @@ func TestParseFamiliesWithCache(t *testing.T) {
 		{"first scrape", all, []step{{text: a + b + c, kept: all}}},
 		{"nothing changed", all, []step{
 			{text: a + b + c, kept: all},
-			{text: a + b + c, reused: all, kept: all, same: true},
+			{text: a + b + c, reused: true, kept: all},
 		}},
 		{"one family changed", all, []step{
 			{text: a + b + c, kept: all},
-			{text: aValue + b + c, reused: []string{"b_total", "c"}, kept: all},
-			{text: aValue + bValue + c, reused: []string{"a", "c"}, kept: all},
+			{text: aValue + b + c, kept: all},
+			{text: aValue + bValue + c, kept: all},
 		}},
 		{"HELP changed", all, []step{
 			{text: a + b + c, kept: all},
-			{text: aHelp + b + c, reused: []string{"b_total", "c"}, kept: all},
+			{text: aHelp + b + c, kept: all},
 		}},
 		{"a series added, then one dropped", all, []step{
 			{text: a + b + c, kept: all},
-			{text: aMore + b + c, reused: []string{"b_total", "c"}, kept: all},
-			{text: a + b + c, reused: []string{"b_total", "c"}, kept: all},
-			{text: aFewer + b + c, reused: []string{"b_total", "c"}, kept: all},
+			{text: aMore + b + c, kept: all},
+			{text: a + b + c, kept: all},
+			{text: aFewer + b + c, kept: all},
 		}},
 		{"families in another order", all, []step{
 			{text: a + b + c, kept: all},
-			{text: c + a + b, reused: all, kept: all, same: true},
+			{text: c + a + b, kept: all},
 		}},
 		{"a family gone and back", all, []step{
 			{text: a + b + c, kept: all},
-			{text: a + c, reused: []string{"a", "c"}, kept: []string{"a", "c"}},
-			{text: a + b + c, reused: []string{"a", "c"}, kept: all},
+			{text: a + c, kept: []string{"a", "c"}},
+			{text: a + b + c, kept: all},
 		}},
 		{"a family in two blocks, changed in the second", all, []step{
 			{text: split, kept: all},
-			{text: split, reused: all, kept: all, same: true},
-			{text: splitNew, reused: []string{"b_total", "c"}, kept: all},
-			{text: a + b + c, reused: []string{"b_total", "c"}, kept: all},
+			{text: split, reused: true, kept: all},
+			{text: splitNew, kept: all},
+			{text: a + b + c, kept: all},
 		}},
 		{"a family declared without series", []string{"a", "b_total", "e"}, []step{
 			{text: a + empty + b, kept: []string{"a", "b_total"}},
-			{text: a + empty + b, reused: []string{"a", "b_total"}, kept: []string{"a", "b_total"}},
+			{text: a + empty + b, reused: true, kept: []string{"a", "b_total"}},
 		}},
+		// The family that starts with a sample is in the parse, and so in what is kept.
 		{"a family that starts with a sample", []string{"a", "s"}, []step{
-			{text: sample + a, kept: []string{"a"}},
-			{text: sample + a, reused: []string{"a"}, kept: []string{"a"}, same: true},
+			{text: sample + a, kept: []string{"a", "s"}},
+			{text: sample + a, reused: true, kept: []string{"a", "s"}},
 		}},
 		{"a malformed line in a changed family, then a good scrape", all, []step{
 			{text: a + b + c, kept: all},
 			{text: a + bBad + c, errLine: 6},
 			{text: a + "{bad} 1\n" + b + c, errLine: 5},
-			{text: a + bValue + c, reused: []string{"a", "c"}, kept: all},
+			{text: a + bValue + c, kept: all},
 		}},
 		{"an unterminated last line", all, []step{
 			{text: a + b + c, kept: all},
 			{text: strings.TrimSuffix(a+b+c, "\n"), errLine: 11},
 			// Without a cache the parser reports a second HELP line of a, not the end of input.
 			{text: a + b + c + "# HELP a A.", errLine: 12},
-			{text: a + b + c + " \t", reused: all, kept: all, same: true},
+			// A blank last line is in the filtered text, which is then not the kept one.
+			{text: a + b + c + " \t", kept: all},
 		}},
 		{"a read set that changes", nil, []step{
 			{text: a + b + c, read: []string{"a", "b_total"}, kept: []string{"a", "b_total"}},
-			{text: a + b + c, read: []string{"b_total", "c"}, reused: []string{"b_total"}, kept: []string{"b_total", "c"}},
-			{text: a + b + c, read: []string{"a", "b_total"}, reused: []string{"b_total"}, kept: []string{"a", "b_total"}},
+			{text: a + b + c, read: []string{"b_total", "c"}, kept: []string{"b_total", "c"}},
+			{text: a + b + c, read: []string{"a", "b_total"}, kept: []string{"a", "b_total"}},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,18 +260,16 @@ func TestParseFamiliesWithCache(t *testing.T) {
 					continue
 				}
 				require.NoError(t, err, msg)
-				after := keptScrapeOf(&cache)
-				var last keptScrape
+				require.Equal(t, s.reused, before != nil && before == cache.last.Load(), "%s: reused", msg)
+				assert.Equal(t, s.kept, sortedNames(keptScrapeOf(&cache)), "%s: kept", msg)
 				if before != nil {
-					last = *before
-				}
-				assert.Equal(t, s.reused, reusedFamilies(last, after), "%s: reused", msg)
-				assert.Equal(t, s.kept, sortedNames(after), "%s: kept", msg)
-				require.Equal(t, s.same, before == cache.last.Load(), "%s: the kept scrape is the object it was", msg)
-				for _, name := range s.reused {
-					// A new family object over the kept series, so the merges cannot reach the kept one.
-					require.NotSame(t, after[name].family, got[name], msg)
-					require.Same(t, after[name].family.Metric[0], got[name].Metric[0], msg)
+					for name, family := range got {
+						if k, ok := before.families[name]; ok {
+							// A new family object, over the kept series only if the kept parse is returned.
+							require.NotSame(t, k, family, msg)
+							require.Equal(t, s.reused, k.Metric[0] == family.Metric[0], "%s: family %s", msg, name)
+						}
+					}
 				}
 				requireKeptAsParsed(t, &cache, msg)
 			}
@@ -299,8 +294,8 @@ func gaugeOfSize(name, labels string, size int) string {
 	return "# HELP " + name + " " + pad + "\n" + typ + series.String()
 }
 
-// A scrape whose read lines take more than maxKeptScrapeLines bytes is parsed as without a cache,
-// and the cache keeps nothing of it or of the scrape before.
+// A scrape whose filtered text takes more than maxKeptScrapeLines bytes is parsed as without a
+// cache, and the cache keeps nothing of it or of the scrape before.
 func TestParseFamiliesWithCacheOverTheBound(t *testing.T) {
 	const (
 		a = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 2\n"
@@ -312,8 +307,12 @@ func TestParseFamiliesWithCacheOverTheBound(t *testing.T) {
 	over := gaugeOfSize("big", "", maxKeptScrapeLines+1)
 	require.Len(t, atBound, maxKeptScrapeLines)
 	require.Len(t, over, maxKeptScrapeLines+1)
-	// A family that is not read, which the bound does not count.
+	// A family that is not read: the filter leaves a newline for each of its lines, which the
+	// bound counts.
 	unread := gaugeOfSize("u", "", 1024)
+	unreadLines := strings.Count(unread, "\n")
+	atBoundBeside := gaugeOfSize("big", "", maxKeptScrapeLines-unreadLines) + unread
+	overBeside := gaugeOfSize("big", "", maxKeptScrapeLines-unreadLines+1) + unread
 	read := readSet("a", "b_total", "c", "big")
 	var cache ScrapeCache
 	for i, s := range []struct {
@@ -328,9 +327,9 @@ func TestParseFamiliesWithCacheOverTheBound(t *testing.T) {
 		{text: small + over},
 		{text: small, kept: all},
 		{text: small, reused: all, kept: all},
-		// The read lines are those of big alone: at the bound and one byte over it.
-		{text: atBound + unread, kept: []string{"big"}},
-		{text: over},
+		// The filtered text is big's lines and u's newlines: at the bound and one byte over it.
+		{text: atBoundBeside, kept: []string{"big"}},
+		{text: overBeside},
 		{text: atBound, kept: []string{"big"}},
 		{text: atBound, reused: []string{"big"}, kept: []string{"big"}},
 	} {
@@ -343,19 +342,19 @@ func TestParseFamiliesWithCacheOverTheBound(t *testing.T) {
 			continue
 		}
 		require.NoError(t, err, msg)
-		var last keptScrape
+		var last map[string]*dto.MetricFamily
 		if before != nil {
-			last = *before
+			last = before.families
 		}
 		after := keptScrapeOf(&cache)
-		require.Equal(t, s.reused, reusedFamilies(last, after), "%s: reused", msg)
+		require.Equal(t, s.reused, reusedFamilies(before, cache.last.Load()), "%s: reused", msg)
 		require.ElementsMatch(t, s.kept, sortedNames(after), "%s: kept", msg)
 		require.Equal(t, s.kept != nil, cache.HasKeptScrape(), msg)
 		// A family is answered from the kept parse only if it is reused.
 		for name, family := range got {
 			if k, ok := last[name]; ok {
 				_, reused := readSet(s.reused...)[name]
-				require.Equal(t, reused, k.family.Metric[0] == family.Metric[0], "%s: family %s", msg, name)
+				require.Equal(t, reused, k.Metric[0] == family.Metric[0], "%s: family %s", msg, name)
 			}
 		}
 		requireKeptAsParsed(t, &cache, msg)
@@ -401,20 +400,12 @@ func TestParseFamiliesWithCacheOnVLLMSample(t *testing.T) {
 			var cache ScrapeCache
 			for k := 0; k < 4; k++ {
 				msg := fmt.Sprintf("step %d", k)
-				before := keptScrapeOf(&cache)
+				before := cache.last.Load()
 				_, err := parseAsWithoutCache(t, &cache, addToFamilies(vllm, tc.families, float64(k)), read, msg)
 				require.NoError(t, err, msg)
-				after := keptScrapeOf(&cache)
-				require.NotEmpty(t, after, msg)
-				var unchanged []string
-				if k > 0 {
-					for _, name := range sortedNames(after) {
-						if _, changed := readSet(tc.families...)[name]; !changed {
-							unchanged = append(unchanged, name)
-						}
-					}
-				}
-				require.Equal(t, unchanged, reusedFamilies(before, after), msg)
+				require.NotEmpty(t, keptScrapeOf(&cache), msg)
+				// Each step changes the text, so nothing is reused.
+				require.Nil(t, reusedFamilies(before, cache.last.Load()), msg)
 				requireKeptAsParsed(t, &cache, msg)
 			}
 		})
@@ -602,10 +593,10 @@ func TestParseFamiliesWithCacheOnRandomText(t *testing.T) {
 			good = append(good[:0:0], lines...)
 			succeeded++
 			if before != nil {
-				r := reusedFamilies(*before, keptScrapeOf(&cache))
+				r := reusedFamilies(before, cache.last.Load())
 				if text == lastText && assert.ObjectsAreEqual(lastRead, sortedNames(read)) {
-					// The last text that parsed, whose read lines the kept scrape holds, with the same read set.
-					require.ElementsMatch(t, sortedNames(*before), r, msg)
+					// The last text that parsed, whose filtered text the kept scrape holds, with the same read set.
+					require.ElementsMatch(t, sortedNames(before.families), r, msg)
 					repeated++
 				}
 				reused += len(r)
@@ -643,11 +634,11 @@ func FuzzParseFamiliesWithCache(f *testing.F) {
 	f.Add(a+b+c, a+bBad+c, all)
 	// An unterminated last line.
 	f.Add(a+b+c, strings.TrimSuffix(a+b+c, "\n"), all)
-	// A family that starts with a sample, beside a family that is reused.
+	// A family that starts with a sample, beside a read family.
 	f.Add("s 1\n"+a, "s 2\n"+a, all)
 	// A histogram beside a family named like one of its suffixes, the latter changed.
 	f.Add(hist+"# TYPE a_total counter\na_total 5\n", hist+"# TYPE a_total counter\na_total 6\n", all)
-	// An empty read set: nothing is read and nothing is kept.
+	// An empty read set: nothing is read, and no family is kept.
 	f.Add(a+b+c, aValue+b+c, uint16(0))
 	names := []string{"a", "a_sum", "a_count", "a_bucket", "a_total", "b", "b_sum", "b_bucket", "c_count",
 		"c", "vllm:x", "vllm:x_bucket", "vllm:x_created", "_sum", "x_count_sum", "b_total"}
@@ -668,7 +659,7 @@ func FuzzParseFamiliesWithCache(f *testing.F) {
 			}
 			for name, k := range keptScrapeOf(&cache) {
 				if family, ok := got[name]; ok {
-					require.NotSame(t, k.family, family, "%s: family %s", msg, name)
+					require.NotSame(t, k, family, "%s: family %s", msg, name)
 				}
 			}
 			requireKeptAsParsed(t, &cache, msg)
