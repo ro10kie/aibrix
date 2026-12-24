@@ -33,7 +33,16 @@ const maxPooledScrapeBuffer = 4 << 20
 
 // maxKeptScrapeLines bounds the bytes of read families' lines that a ScrapeCache keeps. A scrape
 // with more is parsed without reuse and, if it parses, empties the cache.
-const maxKeptScrapeLines = 256 << 10
+var maxKeptScrapeLines = 256 << 10
+
+// SetMaxKeptScrapeLines sets maxKeptScrapeLines to n and returns its previous value. It exists for
+// the comparison of bounds, BenchmarkPodMetricsScrapeBound in pkg/cache, and is no part of the pull
+// request.
+func SetMaxKeptScrapeLines(n int) int {
+	previous := maxKeptScrapeLines
+	maxKeptScrapeLines = n
+	return previous
+}
 
 // Parsed families copy their strings, so a scrape buffer can be reused once parsed.
 var scrapeBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
